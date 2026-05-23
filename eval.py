@@ -56,13 +56,142 @@ VARIANT_CONFIG = {
 # 4 metrics từ slide: Faithfulness, Answer Relevance, Context Recall, Completeness
 # =============================================================================
 
+def _judge_openai(prompt: str) -> Dict[str, Any]:
+    """GPT-4o judge — stronger than gpt-4o-mini, reduces lenient bias."""
+    import json as _json, os
+    from openai import OpenAI
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    response = client.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0,
+        max_tokens=256,
+        response_format={"type": "json_object"},
+    )
+    return _json.loads(response.choices[0].message.content)
+
+
+def _judge_anthropic(prompt: str) -> Dict[str, Any]:
+    """Claude Sonnet 4.6 judge — cross-provider to cancel self-preference bias."""
+    import json as _json, os
+    import anthropic
+    client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    response = client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=256,
+        temperature=0,
+        messages=[{"role": "user", "content": prompt + "\n\nRespond with valid JSON only."}],
+    )
+    raw = response.content[0].text.strip() if response.content else ""
+    if not raw:
+        raise ValueError("Claude returned empty response")
+    # Strip markdown fences if present
+    if raw.startswith("```"):
+        parts = raw.split("```")
+        raw = parts[1] if len(parts) > 1 else raw
+        if raw.startswith("json"):
+            raw = raw[4:]
+    return _json.loads(raw.strip())
+
+
+def _judge_prometheus(prompt: str) -> Optional[Dict[str, Any]]:
+    """
+    Prometheus-2 judge (open-source evaluation model) via Together AI.
+    Requires TOGETHER_API_KEY. Skips gracefully if key not set.
+
+    Prometheus-2 is fine-tuned specifically for LLM evaluation tasks —
+    less self-preference bias than GPT/Claude on their own outputs.
+    Alternative: run locally via HuggingFace (prometheus-eval/prometheus-7b-v2.0).
+    M-Prometheus (multilingual variant) is better for Vietnamese/mixed-language corpora.
+    """
+    import os, json as _json
+    api_key = os.getenv("TOGETHER_API_KEY")
+    if not api_key:
+        return None
+    try:
+        from openai import OpenAI  # Together AI exposes an OpenAI-compatible endpoint
+        client = OpenAI(api_key=api_key, base_url="https://api.together.xyz/v1")
+        response = client.chat.completions.create(
+            model="prometheus-eval/prometheus-7b-v2.0",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+            max_tokens=256,
+        )
+        return _json.loads(response.choices[0].message.content)
+    except Exception as e:
+        print(f"  [Prometheus-2 skipped: {e}]")
+        return None
+
+
+def _ensemble_judge(prompt: str) -> Dict[str, Any]:
+    """
+    Panel of Experts: GPT-4o + Claude Sonnet 4.6 + Prometheus-2 (optional).
+
+    Giải quyết Self-Preference Bias: mỗi model có xu hướng ưu ái output của chính
+    mình (hoặc output cùng nhà cung cấp). Ensemble nhiều provider triệt tiêu bias đó.
+
+    Aggregation: majority vote (điểm xuất hiện nhiều nhất).
+    Nếu không có majority (3 điểm khác nhau), dùng median làm fallback.
+    """
+    from collections import Counter
+
+    judges_results: List[tuple] = []
+
+    # Judge 1: GPT-4o
+    try:
+        r = _judge_openai(prompt)
+        judges_results.append(("gpt-4o", int(r["score"]), r.get("reason", "")))
+    except Exception as e:
+        print(f"  [GPT-4o judge error: {e}]")
+
+    # Judge 2: Claude Sonnet 4.6
+    try:
+        r = _judge_anthropic(prompt)
+        judges_results.append(("claude-sonnet-4-6", int(r["score"]), r.get("reason", "")))
+    except Exception as e:
+        print(f"  [Claude judge error: {e}]")
+
+    # Judge 3: Prometheus-2 (optional — skips if TOGETHER_API_KEY not set)
+    r3 = _judge_prometheus(prompt)
+    if r3:
+        try:
+            judges_results.append(("prometheus-2", int(r3["score"]), r3.get("reason", "")))
+        except Exception:
+            pass
+
+    if not judges_results:
+        return {"score": None, "reason": "All judges failed", "judges": []}
+
+    scores = [s for _, s, _ in judges_results]
+    counts = Counter(scores)
+    max_count = max(counts.values())
+    majority_candidates = [s for s, c in counts.items() if c == max_count]
+
+    if len(majority_candidates) == 1:
+        final_score = majority_candidates[0]
+        method = "majority_vote"
+    else:
+        # Tie (e.g. 3 different scores) — median as fallback
+        final_score = round(sum(scores) / len(scores))
+        method = "median_fallback"
+
+    judge_details = [{"model": m, "score": s, "reason": r} for m, s, r in judges_results]
+    score_summary = " | ".join(f"{m}={s}" for m, s, _ in judges_results)
+
+    return {
+        "score": final_score,
+        "reason": f"[{method}] {score_summary}",
+        "method": method,
+        "judges": judge_details,
+    }
+
+
 def score_faithfulness(
     answer: str,
     chunks_used: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """
     Faithfulness: Câu trả lời có bám đúng chứng cứ đã retrieve không?
-    Câu hỏi: Model có tự bịa thêm thông tin ngoài retrieved context không?
 
     Thang điểm 1-5:
       5: Mọi thông tin trong answer đều có trong retrieved chunks
@@ -70,30 +199,37 @@ def score_faithfulness(
       3: Phần lớn grounded, một số thông tin có thể từ model knowledge
       2: Nhiều thông tin không có trong retrieved chunks
       1: Câu trả lời không grounded, phần lớn là model bịa
-
-    TODO Sprint 4 — Có 2 cách chấm:
-
-    Cách 1 — Chấm thủ công (Manual, đơn giản):
-        Đọc answer và chunks_used, chấm điểm theo thang trên.
-        Ghi lý do ngắn gọn vào "notes".
-
-    Cách 2 — LLM-as-Judge (Tự động, nâng cao):
-        Gửi prompt cho LLM:
-            "Given these retrieved chunks: {chunks}
-             And this answer: {answer}
-             Rate the faithfulness on a scale of 1-5.
-             5 = completely grounded in the provided context.
-             1 = answer contains information not in the context.
-             Output JSON: {'score': <int>, 'reason': '<string>'}"
-
-    Trả về dict với: score (1-5) và notes (lý do)
     """
-    # TODO Sprint 4: Implement scoring
-    # Tạm thời trả về None (yêu cầu chấm thủ công)
-    return {
-        "score": None,
-        "notes": "TODO: Chấm thủ công hoặc implement LLM-as-Judge",
-    }
+    if not answer or answer.startswith("ERROR") or answer == "PIPELINE_NOT_IMPLEMENTED":
+        return {"score": None, "notes": "Pipeline error — không chấm được"}
+
+    context_text = "\n\n".join(c.get("text", "") for c in chunks_used)
+    prompt = f"""You are an evaluation judge. Given the retrieved context and a model answer, rate faithfulness on a scale of 1-5.
+
+Faithfulness measures: Does every claim in the answer appear in the retrieved context? The model should NOT use prior knowledge.
+
+Scale:
+5 = Every statement is directly supported by the context
+4 = Almost fully grounded, one minor uncertain detail
+3 = Mostly grounded, some info may come from model knowledge
+2 = Several claims not found in context
+1 = Answer is largely hallucinated / not from context
+
+Special case: If the answer says "Không đủ dữ liệu" (abstain) and the context does not contain the answer, score = 5 (correct abstain is faithful).
+
+Retrieved context:
+{context_text[:2000]}
+
+Model answer:
+{answer}
+
+Respond with JSON only: {{"score": <int 1-5>, "reason": "<one sentence>"}}"""
+
+    try:
+        result = _ensemble_judge(prompt)
+        return {"score": result["score"], "notes": result.get("reason", ""), "judges": result.get("judges", [])}
+    except Exception as e:
+        return {"score": None, "notes": f"Judge error: {e}"}
 
 
 def score_answer_relevance(
@@ -102,7 +238,6 @@ def score_answer_relevance(
 ) -> Dict[str, Any]:
     """
     Answer Relevance: Answer có trả lời đúng câu hỏi người dùng hỏi không?
-    Câu hỏi: Model có bị lạc đề hay trả lời đúng vấn đề cốt lõi không?
 
     Thang điểm 1-5:
       5: Answer trả lời trực tiếp và đầy đủ câu hỏi
@@ -110,13 +245,34 @@ def score_answer_relevance(
       3: Trả lời có liên quan nhưng chưa đúng trọng tâm
       2: Trả lời lạc đề một phần
       1: Không trả lời câu hỏi
-
-    TODO Sprint 4: Implement tương tự score_faithfulness
     """
-    return {
-        "score": None,
-        "notes": "TODO: Implement score_answer_relevance",
-    }
+    if not answer or answer.startswith("ERROR") or answer == "PIPELINE_NOT_IMPLEMENTED":
+        return {"score": None, "notes": "Pipeline error — không chấm được"}
+
+    prompt = f"""You are an evaluation judge. Rate how well the answer addresses the user's question, on a scale of 1-5.
+
+Answer Relevance measures: Does the answer directly address the core of the question?
+
+Scale:
+5 = Directly and fully answers the question
+4 = Answers correctly but missing a minor detail
+3 = Somewhat relevant but misses the main point
+2 = Partially off-topic
+1 = Does not answer the question
+
+Special case: If the question asks about something truly not in the corpus and the answer says "Không đủ dữ liệu" (correct abstain), score = 5.
+
+Question: {query}
+
+Answer: {answer}
+
+Respond with JSON only: {{"score": <int 1-5>, "reason": "<one sentence>"}}"""
+
+    try:
+        result = _ensemble_judge(prompt)
+        return {"score": result["score"], "notes": result.get("reason", ""), "judges": result.get("judges", [])}
+    except Exception as e:
+        return {"score": None, "notes": f"Judge error: {e}"}
 
 
 def score_context_recall(
@@ -191,17 +347,40 @@ def score_completeness(
       2: Thiếu nhiều thông tin quan trọng
       1: Thiếu phần lớn nội dung cốt lõi
 
-    TODO Sprint 4:
-    Option 1 — Chấm thủ công: So sánh answer vs expected_answer và chấm.
-    Option 2 — LLM-as-Judge:
-        "Compare the model answer with the expected answer.
-         Rate completeness 1-5. Are all key points covered?
-         Output: {'score': int, 'missing_points': [str]}"
+    LLM-as-Judge: so sánh answer vs expected_answer.
     """
-    return {
-        "score": None,
-        "notes": "TODO: Implement score_completeness (so sánh với expected_answer)",
-    }
+    if not answer or answer.startswith("ERROR") or answer == "PIPELINE_NOT_IMPLEMENTED":
+        return {"score": None, "notes": "Pipeline error — không chấm được"}
+    if not expected_answer:
+        return {"score": None, "notes": "No expected answer to compare"}
+
+    prompt = f"""You are an evaluation judge. Compare the model answer against the expected answer and rate completeness on a scale of 1-5.
+
+Completeness measures: Does the model answer cover all the key points in the expected answer?
+
+Scale:
+5 = All key points from expected answer are present
+4 = Missing one minor detail
+3 = Missing some important information
+2 = Missing much of the important content
+1 = Missing most of the core content
+
+Special case: If expected answer says the information is not available and the model also says "Không đủ dữ liệu", score = 5.
+
+Question: {query}
+
+Expected answer: {expected_answer}
+
+Model answer: {answer}
+
+Respond with JSON only: {{"score": <int 1-5>, "missing_points": ["<point1>", ...], "reason": "<one sentence>"}}"""
+
+    try:
+        result = _ensemble_judge(prompt)
+        notes = result.get("reason", "")
+        return {"score": result["score"], "notes": notes, "judges": result.get("judges", [])}
+    except Exception as e:
+        return {"score": None, "notes": f"Judge error: {e}"}
 
 
 # =============================================================================
@@ -486,30 +665,26 @@ if __name__ == "__main__":
         print("Pipeline chưa implement. Hoàn thành Sprint 2 trước.")
         baseline_results = []
 
-    # --- Chạy Variant (sau khi Sprint 3 hoàn thành) ---
-    # TODO Sprint 4: Uncomment sau khi implement variant trong rag_answer.py
-    # print("\n--- Chạy Variant ---")
-    # variant_results = run_scorecard(
-    #     config=VARIANT_CONFIG,
-    #     test_questions=test_questions,
-    #     verbose=True,
-    # )
-    # variant_md = generate_scorecard_summary(variant_results, VARIANT_CONFIG["label"])
-    # (RESULTS_DIR / "scorecard_variant.md").write_text(variant_md, encoding="utf-8")
+    # --- Chạy Variant ---
+    print("\n--- Chạy Variant ---")
+    try:
+        variant_results = run_scorecard(
+            config=VARIANT_CONFIG,
+            test_questions=test_questions,
+            verbose=True,
+        )
+        variant_md = generate_scorecard_summary(variant_results, VARIANT_CONFIG["label"])
+        variant_path = RESULTS_DIR / "scorecard_variant.md"
+        variant_path.write_text(variant_md, encoding="utf-8")
+        print(f"\nScorecard lưu tại: {variant_path}")
+    except NotImplementedError:
+        print("Pipeline chưa implement variant.")
+        variant_results = []
 
     # --- A/B Comparison ---
-    # TODO Sprint 4: Uncomment sau khi có cả baseline và variant
-    # if baseline_results and variant_results:
-    #     compare_ab(
-    #         baseline_results,
-    #         variant_results,
-    #         output_csv="ab_comparison.csv"
-    #     )
-
-    print("\n\nViệc cần làm Sprint 4:")
-    print("  1. Hoàn thành Sprint 2 + 3 trước")
-    print("  2. Chấm điểm thủ công hoặc implement LLM-as-Judge trong score_* functions")
-    print("  3. Chạy run_scorecard(BASELINE_CONFIG)")
-    print("  4. Chạy run_scorecard(VARIANT_CONFIG)")
-    print("  5. Gọi compare_ab() để thấy delta")
-    print("  6. Cập nhật docs/tuning-log.md với kết quả và nhận xét")
+    if baseline_results and variant_results:
+        compare_ab(
+            baseline_results,
+            variant_results,
+            output_csv="ab_comparison.csv",
+        )

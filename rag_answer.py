@@ -54,32 +54,32 @@ def retrieve_dense(query: str, top_k: int = TOP_K_SEARCH) -> List[Dict[str, Any]
           - "text": nội dung chunk
           - "metadata": metadata (source, section, effective_date, ...)
           - "score": cosine similarity score
-
-    TODO Sprint 2:
-    1. Embed query bằng cùng model đã dùng khi index (xem index.py)
-    2. Query ChromaDB với embedding đó
-    3. Trả về kết quả kèm score
-
-    Gợi ý:
-        import chromadb
-        from index import get_embedding, CHROMA_DB_DIR
-
-        client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
-        collection = client.get_collection("rag_lab")
-
-        query_embedding = get_embedding(query)
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=top_k,
-            include=["documents", "metadatas", "distances"]
-        )
-        # Lưu ý: distances trong ChromaDB cosine = 1 - similarity
-        # Score = 1 - distance
     """
-    raise NotImplementedError(
-        "TODO Sprint 2: Implement retrieve_dense().\n"
-        "Tham khảo comment trong hàm để biết cách query ChromaDB."
+    import chromadb
+    from index import get_embedding, CHROMA_DB_DIR
+
+    client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
+    collection = client.get_collection("rag_lab")
+
+    query_embedding = get_embedding(query)
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=top_k,
+        include=["documents", "metadatas", "distances"],
     )
+
+    chunks = []
+    for doc, meta, dist in zip(
+        results["documents"][0],
+        results["metadatas"][0],
+        results["distances"][0],
+    ):
+        chunks.append({
+            "text": doc,
+            "metadata": meta,
+            "score": 1 - dist,  # ChromaDB cosine distance → similarity
+        })
+    return chunks
 
 
 # =============================================================================
@@ -93,26 +93,36 @@ def retrieve_sparse(query: str, top_k: int = TOP_K_SEARCH) -> List[Dict[str, Any
 
     Mạnh ở: exact term, mã lỗi, tên riêng (ví dụ: "ERR-403", "P1", "refund")
     Hay hụt: câu hỏi paraphrase, đồng nghĩa
-
-    TODO Sprint 3 (nếu chọn hybrid):
-    1. Cài rank_bm25: pip install rank-bm25
-    2. Load tất cả chunks từ ChromaDB (hoặc rebuild từ docs)
-    3. Tokenize và tạo BM25Index
-    4. Query và trả về top_k kết quả
-
-    Gợi ý:
-        from rank_bm25 import BM25Okapi
-        corpus = [chunk["text"] for chunk in all_chunks]
-        tokenized_corpus = [doc.lower().split() for doc in corpus]
-        bm25 = BM25Okapi(tokenized_corpus)
-        tokenized_query = query.lower().split()
-        scores = bm25.get_scores(tokenized_query)
-        top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
     """
-    # TODO Sprint 3: Implement BM25 search
-    # Tạm thời return empty list
-    print("[retrieve_sparse] Chưa implement — Sprint 3")
-    return []
+    import chromadb
+    from rank_bm25 import BM25Okapi
+    from index import CHROMA_DB_DIR
+
+    client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
+    collection = client.get_collection("rag_lab")
+
+    # Load toàn bộ corpus từ ChromaDB
+    all_results = collection.get(include=["documents", "metadatas"])
+    all_docs = all_results["documents"]
+    all_metas = all_results["metadatas"]
+
+    tokenized_corpus = [doc.lower().split() for doc in all_docs]
+    bm25 = BM25Okapi(tokenized_corpus)
+
+    tokenized_query = query.lower().split()
+    scores = bm25.get_scores(tokenized_query)
+
+    top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
+
+    chunks = []
+    max_score = scores[top_indices[0]] if top_indices and scores[top_indices[0]] > 0 else 1.0
+    for idx in top_indices:
+        chunks.append({
+            "text": all_docs[idx],
+            "metadata": all_metas[idx],
+            "score": float(scores[idx]) / max_score if max_score > 0 else 0.0,
+        })
+    return chunks
 
 
 # =============================================================================
@@ -148,10 +158,30 @@ def retrieve_hybrid(
     - Corpus có cả câu tự nhiên VÀ tên riêng, mã lỗi, điều khoản
     - Query như "Approval Matrix" khi doc đổi tên thành "Access Control SOP"
     """
-    # TODO Sprint 3: Implement hybrid RRF
-    # Tạm thời fallback về dense
-    print("[retrieve_hybrid] Chưa implement RRF — fallback về dense")
-    return retrieve_dense(query, top_k)
+    dense_results = retrieve_dense(query, top_k=top_k)
+    sparse_results = retrieve_sparse(query, top_k=top_k)
+
+    # Reciprocal Rank Fusion — dùng text làm key để merge
+    rrf_scores: Dict[str, float] = {}
+    chunk_map: Dict[str, Dict[str, Any]] = {}
+
+    for rank, chunk in enumerate(dense_results):
+        key = chunk["text"]
+        rrf_scores[key] = rrf_scores.get(key, 0) + dense_weight * (1 / (60 + rank))
+        chunk_map[key] = chunk
+
+    for rank, chunk in enumerate(sparse_results):
+        key = chunk["text"]
+        rrf_scores[key] = rrf_scores.get(key, 0) + sparse_weight * (1 / (60 + rank))
+        chunk_map[key] = chunk
+
+    sorted_keys = sorted(rrf_scores, key=lambda k: rrf_scores[k], reverse=True)[:top_k]
+    results = []
+    for key in sorted_keys:
+        c = dict(chunk_map[key])
+        c["score"] = rrf_scores[key]
+        results.append(c)
+    return results
 
 
 # =============================================================================
@@ -274,11 +304,13 @@ def build_grounded_prompt(query: str, context_block: str) -> str:
     - Thêm ngôn ngữ phản hồi (tiếng Việt vs tiếng Anh)
     - Điều chỉnh tone phù hợp với use case (CS helpdesk, IT support)
     """
-    prompt = f"""Answer only from the retrieved context below.
-If the context is insufficient to answer the question, say you do not know and do not make up information.
-Cite the source field (in brackets like [1]) when possible.
-Keep your answer short, clear, and factual.
-Respond in the same language as the question.
+    prompt = f"""You are a grounded QA assistant. Answer ONLY using the provided context below.
+Rules:
+1. If the context does not explicitly contain the answer, respond exactly: "Không đủ dữ liệu trong tài liệu nội bộ để trả lời câu hỏi này."
+2. Do NOT use any prior knowledge or inference beyond what is written in the context.
+3. Cite sources using brackets like [1], [2] when the context supports your answer.
+4. Keep your answer concise and factual.
+5. Respond in the same language as the question.
 
 Question: {query}
 
@@ -316,10 +348,15 @@ def call_llm(prompt: str) -> str:
 
     Lưu ý: Dùng temperature=0 hoặc thấp để output ổn định cho evaluation.
     """
-    raise NotImplementedError(
-        "TODO Sprint 2: Implement call_llm().\n"
-        "Chọn Option A (OpenAI) hoặc Option B (Gemini) trong TODO comment."
+    from openai import OpenAI
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    response = client.chat.completions.create(
+        model=LLM_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0,
+        max_tokens=512,
     )
+    return response.choices[0].message.content
 
 
 def rag_answer(
@@ -404,51 +441,135 @@ def rag_answer(
     # --- Bước 4: Generate ---
     answer = call_llm(prompt)
 
-    # --- Bước 5: Extract sources ---
-    sources = list({
-        c["metadata"].get("source", "unknown")
-        for c in candidates
-    })
+    # --- Bước 5: Build source_map theo đúng thứ tự [1], [2], [3] ---
+    # source_map cho phép trace mỗi citation [n] về đúng chunk/source
+    source_map = {}
+    for i, chunk in enumerate(candidates, 1):
+        meta = chunk.get("metadata", {})
+        source_map[f"[{i}]"] = {
+            "source": meta.get("source", "unknown"),
+            "section": meta.get("section", ""),
+            "score": chunk.get("score", 0),
+            "text_preview": chunk.get("text", "")[:120],
+        }
+
+    seen: set = set()
+    sources = []
+    for v in source_map.values():
+        s = v["source"]
+        if s not in seen:
+            seen.add(s)
+            sources.append(s)
 
     return {
         "query": query,
         "answer": answer,
         "sources": sources,
+        "source_map": source_map,
         "chunks_used": candidates,
         "config": config,
     }
 
 
 # =============================================================================
+# CITATION INSPECTOR — Kiểm tra citation có đúng không
+# =============================================================================
+
+def print_result(result: Dict[str, Any]) -> None:
+    """
+    In kết quả RAG kèm bảng source_map để verify từng citation [n].
+
+    Ví dụ output:
+        Answer: SLA ticket P1 là 4 giờ [1].
+
+        Citation map:
+          [1] support/sla-p1-2026.pdf | Phần 2: SLA theo mức độ ưu tiên | score=0.62
+              "Ticket P1: - Phản hồi ban đầu (first response): 15 phút..."
+          [2] support/sla-p1-2026.pdf | Phần 3: Quy trình xử lý | score=0.48
+              "Bước 1: Tiếp nhận..."
+    """
+    import re
+
+    print(f"Query : {result['query']}")
+    print(f"Answer: {result['answer']}")
+
+    cited = set(re.findall(r'\[\d+\]', result['answer']))
+
+    print("\nCitation map:")
+    for key, info in result["source_map"].items():
+        marker = "← cited" if key in cited else ""
+        print(f"  {key} {info['source']} | {info['section']} | score={info['score']:.2f}  {marker}")
+        print(f"      \"{info['text_preview']}...\"")
+
+    if not cited:
+        print("  (Không có citation trong câu trả lời)")
+    print()
+
+
+# =============================================================================
 # SPRINT 3: SO SÁNH BASELINE VS VARIANT
 # =============================================================================
 
-def compare_retrieval_strategies(query: str) -> None:
+def compare_retrieval_strategies(queries: List[str]) -> None:
     """
-    So sánh các retrieval strategies với cùng một query.
+    Bảng A/B: Baseline (dense) vs Variant (hybrid), chỉ đổi retrieval_mode.
 
-    TODO Sprint 3:
-    Chạy hàm này để thấy sự khác biệt giữa dense, sparse, hybrid.
-    Dùng để justify tại sao chọn variant đó cho Sprint 3.
+    A/B Rule: tất cả tham số khác (top_k_search, top_k_select, llm_model,
+    prompt, chunk_size) giữ nguyên — chỉ retrieval_mode thay đổi.
 
-    A/B Rule (từ slide): Chỉ đổi MỘT biến mỗi lần.
+    Output:
+      - Với mỗi query: answer và top cited source của dense vs hybrid
+      - Dấu ✓ nếu câu trả lời có citation, ✗ nếu abstain
+      - Top-1 source retrieved để thấy retrieval khác nhau ở đâu
     """
-    print(f"\n{'='*60}")
-    print(f"Query: {query}")
-    print('='*60)
+    import re
 
-    strategies = ["dense", "hybrid"]  # Thêm "sparse" sau khi implement
+    BASELINE  = "dense"
+    VARIANT   = "hybrid"
+    FIXED_CFG = dict(top_k_search=TOP_K_SEARCH, top_k_select=TOP_K_SELECT,
+                     use_rerank=False)
 
-    for strategy in strategies:
-        print(f"\n--- Strategy: {strategy} ---")
-        try:
-            result = rag_answer(query, retrieval_mode=strategy, verbose=False)
-            print(f"Answer: {result['answer']}")
-            print(f"Sources: {result['sources']}")
-        except NotImplementedError as e:
-            print(f"Chưa implement: {e}")
-        except Exception as e:
-            print(f"Lỗi: {e}")
+    print("\n" + "=" * 80)
+    print("Sprint 3 — A/B Comparison  |  Biến thay đổi: retrieval_mode")
+    print(f"  Baseline : retrieval_mode = \"{BASELINE}\"")
+    print(f"  Variant  : retrieval_mode = \"{VARIANT}\"")
+    print(f"  Cố định  : top_k_search={FIXED_CFG['top_k_search']}, "
+          f"top_k_select={FIXED_CFG['top_k_select']}, "
+          f"use_rerank={FIXED_CFG['use_rerank']}, model={LLM_MODEL}")
+    print("=" * 80)
+
+    for query in queries:
+        print(f"\nQuery: {query}")
+        print("-" * 80)
+        row = {}
+        for mode in (BASELINE, VARIANT):
+            r = rag_answer(query, retrieval_mode=mode, **FIXED_CFG)
+            cited = re.findall(r'\[\d+\]', r['answer'])
+            top_src = r['source_map'].get('[1]', {}).get('source', '—')
+            top_sec = r['source_map'].get('[1]', {}).get('section', '')
+            has_answer = bool(cited)
+            row[mode] = {
+                "answer": r['answer'],
+                "top_src": top_src,
+                "top_sec": top_sec,
+                "cited": cited,
+                "has_answer": has_answer,
+            }
+
+        for mode in (BASELINE, VARIANT):
+            d = row[mode]
+            flag = "✓ cited" if d['has_answer'] else "✗ abstain"
+            print(f"  [{mode:6}] {flag}")
+            print(f"           Top-1: {d['top_src']} | {d['top_sec']}")
+            print(f"           Answer: {d['answer']}")
+
+        # Highlight nếu kết quả khác nhau
+        if row[BASELINE]['has_answer'] != row[VARIANT]['has_answer']:
+            print("  *** KẾT QUẢ KHÁC NHAU — retrieval_mode có tác động ***")
+        elif row[BASELINE]['top_src'] != row[VARIANT]['top_src']:
+            print("  *** Top-1 source khác nhau — retrieval path khác ***")
+
+    print("\n" + "=" * 80)
 
 
 # =============================================================================
@@ -460,39 +581,31 @@ if __name__ == "__main__":
     print("Sprint 2 + 3: RAG Answer Pipeline")
     print("=" * 60)
 
-    # Test queries từ data/test_questions.json
-    test_queries = [
+    # ---------------------------------------------------------------
+    # Sprint 2: Baseline Dense — 4 câu hỏi mẫu
+    # ---------------------------------------------------------------
+    sprint2_queries = [
         "SLA xử lý ticket P1 là bao lâu?",
         "Khách hàng có thể yêu cầu hoàn tiền trong bao nhiêu ngày?",
         "Ai phải phê duyệt để cấp quyền Level 3?",
-        "ERR-403-AUTH là lỗi gì?",  # Query không có trong docs → kiểm tra abstain
+        "ERR-403-AUTH là lỗi gì?",  # Không có trong docs → abstain
     ]
 
-    print("\n--- Sprint 2: Test Baseline (Dense) ---")
-    for query in test_queries:
+    print("\n--- Sprint 2: Baseline (Dense Retrieval) ---")
+    for query in sprint2_queries:
         print(f"\nQuery: {query}")
-        try:
-            result = rag_answer(query, retrieval_mode="dense", verbose=True)
-            print(f"Answer: {result['answer']}")
-            print(f"Sources: {result['sources']}")
-        except NotImplementedError:
-            print("Chưa implement — hoàn thành TODO trong retrieve_dense() và call_llm() trước.")
-        except Exception as e:
-            print(f"Lỗi: {e}")
+        result = rag_answer(query, retrieval_mode="dense", verbose=True)
+        print(f"Answer: {result['answer']}")
+        print(f"Sources: {result['sources']}")
 
-    # Uncomment sau khi Sprint 3 hoàn thành:
-    # print("\n--- Sprint 3: So sánh strategies ---")
-    # compare_retrieval_strategies("Approval Matrix để cấp quyền là tài liệu nào?")
-    # compare_retrieval_strategies("ERR-403-AUTH")
-
-    print("\n\nViệc cần làm Sprint 2:")
-    print("  1. Implement retrieve_dense() — query ChromaDB")
-    print("  2. Implement call_llm() — gọi OpenAI hoặc Gemini")
-    print("  3. Chạy rag_answer() với 3+ test queries")
-    print("  4. Verify: output có citation không? Câu không có docs → abstain không?")
-
-    print("\nViệc cần làm Sprint 3:")
-    print("  1. Chọn 1 trong 3 variants: hybrid, rerank, hoặc query transformation")
-    print("  2. Implement variant đó")
-    print("  3. Chạy compare_retrieval_strategies() để thấy sự khác biệt")
-    print("  4. Ghi lý do chọn biến đó vào docs/tuning-log.md")
+    # ---------------------------------------------------------------
+    # Sprint 3: A/B comparison — chỉ đổi retrieval_mode
+    # ---------------------------------------------------------------
+    comparison_queries = [
+        "SLA xử lý ticket P1 là bao lâu?",
+        "Khách hàng có thể yêu cầu hoàn tiền trong bao nhiêu ngày?",
+        "Ai phải phê duyệt để cấp quyền Level 3?",
+        "ERR-403-AUTH là lỗi gì?",
+        "Approval Matrix để cấp quyền là tài liệu nào?",
+    ]
+    compare_retrieval_strategies(comparison_queries)

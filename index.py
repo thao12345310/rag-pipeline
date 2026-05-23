@@ -90,6 +90,10 @@ def preprocess_document(raw_text: str, filepath: str) -> Dict[str, Any]:
             elif line.strip() == "" or line.isupper():
                 # Dòng tên tài liệu (toàn chữ hoa) hoặc dòng trống
                 continue
+            else:
+                # Dòng không phải metadata key — ghi chú, alias, v.v.
+                # Giữ lại để được index thay vì bị bỏ qua
+                content_lines.append(line)
         else:
             content_lines.append(line)
 
@@ -185,123 +189,28 @@ def _split_by_size(
     Cải thiện: split theo paragraph (\n\n) trước, rồi mới ghép đến khi đủ size.
     """
     if len(text) <= chunk_chars:
-        # Toàn bộ section vừa một chunk
-        return [{
-            "text": text,
-            "metadata": {**base_metadata, "section": section},
-        }]
+        return [{"text": text, "metadata": {**base_metadata, "section": section}}]
 
-    # TODO: Implement split theo paragraph với overlap
-    # Gợi ý:
-    # paragraphs = text.split("\n\n")
-    # Ghép paragraphs lại cho đến khi gần đủ chunk_chars
-    # Lấy overlap từ đoạn cuối chunk trước
-
-    # Split theo paragraph trước, rồi ghép lại đến khi gần đủ chunk_chars
-    paragraphs = text.split("\n\n")
-
-    # --- Implement: ghép paragraphs → chunks với overlap ---
+    # Split by paragraph first, then group into chunks with overlap
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
     chunks = []
-    current_chunk_parts = []
+    current_parts: List[str] = []
     current_len = 0
 
     for para in paragraphs:
-        para = para.strip()
-        if not para:
-            continue
         para_len = len(para)
+        if current_len + para_len > chunk_chars and current_parts:
+            chunk_text = "\n\n".join(current_parts)
+            chunks.append({"text": chunk_text, "metadata": {**base_metadata, "section": section}})
+            # Overlap: keep tail of current chunk as context for next
+            overlap_text = chunk_text[-overlap_chars:]
+            current_parts = [overlap_text] if overlap_text else []
+            current_len = len(overlap_text)
+        current_parts.append(para)
+        current_len += para_len
 
-        # Nếu thêm paragraph này vượt quá chunk_chars → lưu chunk hiện tại
-        if current_len + para_len > chunk_chars and current_chunk_parts:
-            chunk_text = "\n\n".join(current_chunk_parts)
-            chunks.append({
-                "text": chunk_text,
-                "metadata": {**base_metadata, "section": section},
-            })
-            # Overlap: lấy đoạn cuối chunk trước để giữ ngữ cảnh
-            overlap_text = chunk_text[-overlap_chars:] if len(chunk_text) > overlap_chars else chunk_text
-            # Tìm ranh giới tự nhiên trong overlap (dấu chấm hoặc xuống dòng)
-            natural_break = overlap_text.rfind(". ")
-            if natural_break == -1:
-                natural_break = overlap_text.rfind("\n")
-            if natural_break != -1:
-                overlap_text = overlap_text[natural_break + 1:].strip()
-            current_chunk_parts = [overlap_text] if overlap_text else []
-            current_len = len(overlap_text) if overlap_text else 0
-
-        # Nếu paragraph đơn lẻ quá dài → chia nhỏ theo câu
-        if para_len > chunk_chars:
-            if current_chunk_parts:
-                chunk_text = "\n\n".join(current_chunk_parts)
-                chunks.append({
-                    "text": chunk_text,
-                    "metadata": {**base_metadata, "section": section},
-                })
-                current_chunk_parts = []
-                current_len = 0
-            sentences = re.split(r'(?<=[.!?])\s+', para)
-            sent_parts = []
-            sent_len = 0
-            for sent in sentences:
-                if sent_len + len(sent) > chunk_chars and sent_parts:
-                    chunk_text = " ".join(sent_parts)
-                    chunks.append({
-                        "text": chunk_text,
-                        "metadata": {**base_metadata, "section": section},
-                    })
-                    sent_parts = sent_parts[-1:]  # overlap từ câu cuối
-                    sent_len = sum(len(s) for s in sent_parts)
-                sent_parts.append(sent)
-                sent_len += len(sent)
-            if sent_parts:
-                remaining = " ".join(sent_parts)
-                current_chunk_parts = [remaining]
-                current_len = len(remaining)
-        else:
-            current_chunk_parts.append(para)
-            current_len += para_len
-
-    # Flush chunk cuối cùng
-    if current_chunk_parts:
-        chunk_text = "\n\n".join(current_chunk_parts)
-        chunks.append({
-            "text": chunk_text,
-            "metadata": {**base_metadata, "section": section},
-        })
-
-    # --- Fallback: character-based split (giữ code gốc để tham khảo) ---
-    # Nếu paragraph-based đã tạo chunks thì dùng, nếu không thì dùng fallback
-    if chunks:
-        return chunks
-
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = min(start + chunk_chars, len(text))
-        chunk_text = text[start:end]
-
-        # TODO: Tìm ranh giới tự nhiên gần nhất (dấu xuống dòng, dấu chấm)
-        # thay vì cắt giữa câu
-        # Implement: tìm ranh giới tự nhiên gần nhất
-        if end < len(text):
-            # Tìm dấu xuống dòng kép (paragraph boundary) gần nhất
-            newline_pos = chunk_text.rfind("\n\n")
-            if newline_pos > chunk_chars // 2:
-                end = start + newline_pos + 2
-                chunk_text = text[start:end]
-            else:
-                # Tìm dấu chấm cuối câu gần nhất
-                period_pos = chunk_text.rfind(". ")
-                if period_pos > chunk_chars // 2:
-                    end = start + period_pos + 2
-                    chunk_text = text[start:end]
-
-        chunks.append({
-            "text": chunk_text,
-            "metadata": {**base_metadata, "section": section},
-        })
-        # Overlap: lùi lại overlap_chars để chunk sau có ngữ cảnh từ chunk trước
-        start = end - overlap_chars
+    if current_parts:
+        chunks.append({"text": "\n\n".join(current_parts), "metadata": {**base_metadata, "section": section}})
 
     return chunks
 
@@ -311,31 +220,24 @@ def _split_by_size(
 # Embed các chunk và lưu vào ChromaDB
 # =============================================================================
 
-def get_embedding(text: str) -> List[float]:
-    """
-    Tạo embedding vector cho một đoạn text.
+_openai_client = None
 
-    TODO Sprint 1:
-    Chọn một trong hai:
-
-    Option A — OpenAI Embeddings (cần OPENAI_API_KEY):
+def _get_openai_client():
+    global _openai_client
+    if _openai_client is None:
         from openai import OpenAI
-        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-        response = client.embeddings.create(
-            input=text,
-            model="text-embedding-3-small"
-        )
-        return response.data[0].embedding
+        _openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    return _openai_client
 
-    Option B — Sentence Transformers (chạy local, không cần API key):
-        from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
-        return model.encode(text).tolist()
-    """
-    raise NotImplementedError(
-        "TODO: Implement get_embedding().\n"
-        "Chọn Option A (OpenAI) hoặc Option B (Sentence Transformers) trong TODO comment."
+
+def get_embedding(text: str) -> List[float]:
+    """Tạo embedding vector cho một đoạn text dùng OpenAI text-embedding-3-small."""
+    client = _get_openai_client()
+    response = client.embeddings.create(
+        input=text,
+        model="text-embedding-3-small",
     )
+    return response.data[0].embedding
 
 
 def build_index(docs_dir: Path = DOCS_DIR, db_dir: Path = CHROMA_DB_DIR) -> None:
@@ -365,9 +267,11 @@ def build_index(docs_dir: Path = DOCS_DIR, db_dir: Path = CHROMA_DB_DIR) -> None
     print(f"Đang build index từ: {docs_dir}")
     db_dir.mkdir(parents=True, exist_ok=True)
 
-    # TODO: Khởi tạo ChromaDB
-    # client = chromadb.PersistentClient(path=str(db_dir))
-    # collection = client.get_or_create_collection(...)
+    client = chromadb.PersistentClient(path=str(db_dir))
+    collection = client.get_or_create_collection(
+        name="rag_lab",
+        metadata={"hnsw:space": "cosine"},
+    )
 
     total_chunks = 0
     doc_files = list(docs_dir.glob("*.txt"))
@@ -380,32 +284,22 @@ def build_index(docs_dir: Path = DOCS_DIR, db_dir: Path = CHROMA_DB_DIR) -> None
         print(f"  Processing: {filepath.name}")
         raw_text = filepath.read_text(encoding="utf-8")
 
-        # TODO: Gọi preprocess_document
-        # doc = preprocess_document(raw_text, str(filepath))
-
-        # TODO: Gọi chunk_document
-        # chunks = chunk_document(doc)
-
-        # TODO: Embed và lưu từng chunk vào ChromaDB
-        # for i, chunk in enumerate(chunks):
-        #     chunk_id = f"{filepath.stem}_{i}"
-        #     embedding = get_embedding(chunk["text"])
-        #     collection.upsert(
-        #         ids=[chunk_id],
-        #         embeddings=[embedding],
-        #         documents=[chunk["text"]],
-        #         metadatas=[chunk["metadata"]],
-        #     )
-        # total_chunks += len(chunks)
-
-        # Placeholder để code không lỗi khi chưa implement
         doc = preprocess_document(raw_text, str(filepath))
         chunks = chunk_document(doc)
-        print(f"    → {len(chunks)} chunks (embedding chưa implement)")
+
+        for i, chunk in enumerate(chunks):
+            chunk_id = f"{filepath.stem}_{i}"
+            embedding = get_embedding(chunk["text"])
+            collection.upsert(
+                ids=[chunk_id],
+                embeddings=[embedding],
+                documents=[chunk["text"]],
+                metadatas=[chunk["metadata"]],
+            )
+        print(f"    → {len(chunks)} chunks indexed")
         total_chunks += len(chunks)
 
-    print(f"\nHoàn thành! Tổng số chunks: {total_chunks}")
-    print("Lưu ý: Embedding chưa được implement. Xem TODO trong get_embedding() và build_index().")
+    print(f"\nHoàn thành! Tổng số chunks đã index: {total_chunks}")
 
 
 # =============================================================================
@@ -509,20 +403,12 @@ if __name__ == "__main__":
             print(f"\n  [Chunk {i+1}] Section: {chunk['metadata']['section']}")
             print(f"  Text: {chunk['text'][:150]}...")
 
-    # Bước 3: Build index (yêu cầu implement get_embedding)
+    # Bước 3: Build index
     print("\n--- Build Full Index ---")
-    print("Lưu ý: Cần implement get_embedding() trước khi chạy bước này!")
-    # Uncomment dòng dưới sau khi implement get_embedding():
-    # build_index()
+    build_index()
 
     # Bước 4: Kiểm tra index
-    # Uncomment sau khi build_index() thành công:
-    # list_chunks()
-    # inspect_metadata_coverage()
+    list_chunks()
+    inspect_metadata_coverage()
 
-    print("\nSprint 1 setup hoàn thành!")
-    print("Việc cần làm:")
-    print("  1. Implement get_embedding() - chọn OpenAI hoặc Sentence Transformers")
-    print("  2. Implement phần TODO trong build_index()")
-    print("  3. Chạy build_index() và kiểm tra với list_chunks()")
-    print("  4. Nếu chunking chưa tốt: cải thiện _split_by_size() để split theo paragraph")
+    print("\nSprint 1 hoàn thành!")
